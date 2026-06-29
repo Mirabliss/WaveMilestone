@@ -44,13 +44,38 @@ impl MilestonePool {
 
 /// Individual issue bounty claim record.
 ///
-/// # Storage Note (Security — CM-01)
-/// Stored in **Persistent** storage.  A previous version used Temporary
-/// storage, whose entries expire after a ledger TTL.  Once a Temporary entry
-/// is pruned, the duplicate-claim guard returns `None` for that key, allowing
-/// the same `(repo_hash, issue_id)` pair to be re-claimed.  Persistent storage
-/// ensures the completed flag survives for the contract's lifetime, making the
-/// duplicate-claim guard durable.
+/// # Storage Tier: Persistent
+///
+/// `IssueClaim` entries are stored under [`DataKey::IssueClaim`] in
+/// **Persistent** storage (`env.storage().persistent()`).
+///
+/// ## Why not Temporary storage?
+///
+/// Soroban's **Temporary** storage is pruned once its TTL (time-to-live)
+/// ledger sequence expires.  After pruning, `env.storage().temporary().get(…)`
+/// returns `None` for the key — indistinguishable from a key that was never
+/// written.  If claim records were kept in Temporary storage, the
+/// duplicate-claim guard would silently pass for any expired entry, allowing a
+/// maintainer to release the same bounty a second time once the TTL elapsed.
+/// This was **security finding CM-01** and has been fixed by using Persistent
+/// storage exclusively for claim records.
+///
+/// ## TTL management
+///
+/// Persistent entries also carry a TTL, but unlike Temporary entries they are
+/// never silently dropped — they become "archived" when their TTL lapses and
+/// can be restored via state-expiry bump operations.  The contract does not
+/// explicitly bump claim TTLs; operators running long-lived pools should
+/// periodically extend the TTL of claim entries to prevent archival.
+///
+/// ## Migration note (TMP-02)
+///
+/// Claim entries written before the CM-01 fix lived in Temporary storage.
+/// Those entries may have already expired.  Any off-chain indexer or
+/// front-end querying claim state via `is_claimed` or `get_claim_history`
+/// should treat a `false`/`None` result on a historical issue ID with
+/// caution: the absence of a Persistent record does not definitively prove
+/// the issue was never claimed — it may mean the Temporary record expired.
 ///
 /// ## Temporary Storage Leakage Risk (TMP-01)
 /// Any future use of Temporary storage for authorization state — such as
@@ -77,11 +102,16 @@ pub enum DataKey {
     Pool,
     /// Per-issue claim under a specific repository (Persistent storage)
     ///
-    /// Key: (repo_hash: BytesN<32>, issue_id: u32)
+    /// Key: `(repo_hash: BytesN<32>, issue_id: u32)`
     ///
-    /// SECURITY: This key MUST be read/written via `persistent()` storage.
-    /// Using `temporary()` for this key bypasses the duplicate-claim guard
-    /// after TTL expiry (see CM-01 in lib.rs).
+    /// # Storage tier
+    /// MUST be read/written via `env.storage().persistent()`.
+    ///
+    /// Using `env.storage().temporary()` for this key makes the
+    /// duplicate-claim guard bypassable: once the Temporary TTL lapses the
+    /// entry is pruned and `get()` returns `None`, which the guard
+    /// interprets as "unclaimed".  See [`IssueClaim`] and security finding
+    /// CM-01 in `lib.rs` for the full analysis.
     IssueClaim(BytesN<32>, u32),
 }
 
